@@ -11,29 +11,599 @@
 		<script src="https://epicenterprograms.github.io/standards/behavior/firebaseinit.js"></script>
 		<script src="https://epicenterprograms.github.io/standards/behavior/storage.js"></script>
 		<script>
-			var S = Standards;
-            var M = S.storage;
-            M.session.defaultLocation = "/comparisons/";
+			var S = Standards.general;
+			var M = Standards.storage;
+			M.session.defaultLocation = "/comparisons/";
 			M.local.defaultLocation = "/comparisons/";
-			M.server.defaultLocation = "/comparisons/";
-			var title = "";  // the title of the current subject
+			M.server.defaultLocation = "/comparisons/";  // only used by the sync placeholder below
 
+			/*
+			Data model: each subject is one dictionary stored locally at "topics/<encoded title>"
+				{
+					lastUpdated: milliseconds (for future syncing),
+					categoryOrder: ["Food type", "Price ($)", ...],
+					direction: {"Price ($)": "lower", ...},  // which values are "better" for color coding: "none", "higher", or "lower"
+					list: [{"Food type": "Rice", "Price ($)": "2.98", ...}, ...]  // one dictionary per row
+				}
+			*/
+			var title = "";  // the stored title of the current subject ("" if it hasn't been saved yet)
+			var topic = null;  // the current subject's dictionary
+			var view = {type: "all"};  // or {type: "compare", columns: [...]} or {type: "evaluate", category, term, wholeWord}
+			var calculations = [];  // displayed calculations [{a, op, b, direction}]; deliberately never saved with the subject
+			var PALETTES = {  // colors given to S.colorCode (low value -> high value)
+				none: [[255, 255, 255], [110, 170, 255]],
+				higher: [[255, 0, 0], [255, 255, 0], [0, 255, 0]],
+				lower: [[0, 255, 0], [255, 255, 0], [255, 0, 0]]
+			};
+
+			// ---------- sample subject (not stored unless the user saves it) ----------
+			var SAMPLE_NAME = "Food (sample)";
+			function makeSample() {
+				let categories = ["Food type", "Product", "Store", "Price ($)", "Servings", "Calories per serving", "Protein (g)"];
+				let rows = [
+					["Rice", "Long grain white", "Walmart", 2.98, 20, 160, 3],
+					["Instant rice", "Minute Rice", "Kroger", 3.49, 14, 150, 3],
+					["Brown rice", "Lundberg", "Whole Foods", 4.99, 17, 170, 4],
+					["Rice", "Jasmine", "Aldi", 2.49, 22, 160, 3],
+					["Liquorice", "Allsorts", "Walmart", 1.98, 6, 140, 1],  // shouldn't match "Rice"
+					["Oats", "Rolled oats", "Aldi", 2.19, 30, 150, 5],
+					["Oats", "Steel cut", "Kroger", 4.29, 13, 170, 6],
+					["Pasta", "Spaghetti", "Walmart", 1.28, 8, 200, 7]
+				];
+				return {
+					lastUpdated: 0,
+					categoryOrder: categories,
+					direction: {"Price ($)": "lower", "Servings": "higher", "Calories per serving": "lower", "Protein (g)": "higher"},
+					list: rows.map(function (row) {
+						let entry = {};
+						categories.forEach(function (category, index) {
+							entry[category] = String(row[index]);
+						});
+						return entry;
+					})
+				};
+			}
+
+			// ---------- storage ----------
+			function topicKey(name) {
+				return "topics/" + encodeURIComponent(name);
+			}
+			function listTopics() {
+				return M.local.list("topics/").filter(function (key) {
+					return !key.includes("/");
+				}).map(decodeURIComponent).sort();
+			}
+			function autosave() {  // quietly saves a subject that already has a title
+				if (title && topic) {
+					topic.lastUpdated = Date.now();
+					M.local.store(topicKey(title), topic);
+				}
+			}
+			function saveTopic() {
+				readTable();
+				let newTitle = S.getId("subjectTitle").value.trim();
+				if (newTitle == "") {
+					S.makeDialog("Give the subject a title before saving.");
+				} else if (newTitle != title && listTopics().includes(newTitle)) {
+					S.makeDialog("You can't save a subject with that title because one already exists.");
+				} else {
+					topic.lastUpdated = Date.now();
+					M.local.store(topicKey(newTitle), topic);
+					if (title && title != newTitle) {  // if the subject was renamed
+						M.local.forget(topicKey(title));
+						markDeleted(title);
+					}
+					title = newTitle;
+					S.getClass("main-title")[0].textContent = title;
+					S.makeDialog("The information was saved.");
+				}
+			}
+			function markDeleted(name) {  // remembered so a future sync can remove the subject from the account too
+				M.local.store("deleted subjects/" + encodeURIComponent(name), Date.now());
+			}
+
+			//// PLACEHOLDER: sync with the user's account (the server storage code currently has an error)
+			function syncWithAccount() {
+				/*
+				Planned approach (modeled on the memorization site):
+					1. list the subjects on the server with M.server.list("topics/")
+					2. for each subject on both sides, keep whichever has the newer .lastUpdated
+					3. copy subjects that exist on only one side (unless they're in "deleted subjects/")
+					4. remember when the sync finished
+				*/
+				S.makeDialog("Account syncing isn't available yet. Your subjects are saved on this device.");
+			}
+
+			// ---------- table ----------
+			function toNumber(text) {  // returns NaN if the text isn't a number
+				let cleaned = String(text).replace(/[$£€,%\s]/g, "");
+				return /^-?(\d+\.?\d*|\.\d+)$/.test(cleaned) ? Number(cleaned) : NaN;
+			}
+			function matches(value, term, wholeWord) {  // case-insensitive; whole-word matches ignore extra words ("rice" matches "Instant rice", not "liquorice")
+				let escaped = term.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
+				let pattern = wholeWord ? "(^|[^\\p{L}\\p{N}])" + escaped + "($|[^\\p{L}\\p{N}])" : escaped;
+				return new RegExp(pattern, "iu").test(value);
+			}
+			var OPERATIONS = {  // available calculations between two categories
+				"\u00f7": function (x, y) { return x / y; },
+				"\u00d7": function (x, y) { return x * y; },
+				"+": function (x, y) { return x + y; },
+				"\u2212": function (x, y) { return x - y; }
+			};
+			function calculate(entry, calc) {  // the displayed result for one row ("" if it can't be calculated)
+				let result = OPERATIONS[calc.op](toNumber(entry[calc.a] || ""), toNumber(entry[calc.b] || ""));
+				return isFinite(result) ? String(Number(result.toPrecision(3))) : "";
+			}
+			function colorCells(cells, direction) {  // color codes the numbers in a list of cells relative to each other
+				let values = cells.map(function (item) {
+					return toNumber(item.textContent);
+				});
+				let numbers = values.filter(function (value) {
+					return !isNaN(value);
+				});
+				let low = Math.min.apply(null, numbers);
+				let high = Math.max.apply(null, numbers);
+				if (numbers.length > 1 && low != high) {
+					let palette = PALETTES[direction || "none"];
+					cells.forEach(function (item, index) {
+						if (!isNaN(values[index])) {
+							S.colorCode.apply(S, [item, (values[index] - low) / (high - low) * 100].concat(palette));
+							item.style.color = "black";  // keeps the numbers readable with dark themes
+						}
+					});
+				}
+			}
+			function cell(tag, className, editable) {
+				let item = document.createElement(tag);
+				if (className) {
+					item.className = className;
+				}
+				item.contentEditable = editable;
+				return item;
+			}
+			function rowsInView() {
+				let rows = topic.list.map(function (entry, index) {
+					return {entry: entry, number: index + 1};
+				});
+				if (view.type == "all") {
+					return rows;
+				}
+				rows = rows.filter(function (row) {  // ignores empty rows
+					return topic.categoryOrder.some(function (category) {
+						return String(row.entry[category] || "").trim() != "";
+					});
+				});
+				if (view.type == "evaluate") {
+					rows = rows.filter(function (row) {
+						return matches(String(row.entry[view.category] || ""), view.term, view.wholeWord);
+					});
+				}
+				return rows;
+			}
+			function readTable() {  // copies the edited table into the subject (only possible when the whole table is showing)
+				if (view.type != "all" || !topic) {
+					return;
+				}
+				let table = S.getId("displayTable");
+				let selects = table.querySelectorAll("select.direction");
+				let names = [];
+				let direction = {};
+				table.querySelectorAll("th:not(.calculated)").forEach(function (heading, index) {
+					let base = heading.textContent.trim() || "Category " + (index + 1);
+					let name = base;
+					for (let count = 2; names.includes(name); count++) {
+						name = base + " (" + count + ")";
+					}
+					names.push(name);
+					direction[name] = selects[index].value;
+				});
+				topic.categoryOrder = names;
+				topic.direction = direction;
+				topic.list = Array.from(table.querySelectorAll("tr.data-row")).map(function (row) {
+					let entry = {};
+					row.querySelectorAll("td.data-cell").forEach(function (item, index) {
+						entry[names[index]] = item.textContent.trim();
+					});
+					return entry;
+				});
+			}
+			function render() {
+				let table = S.getId("displayTable");
+				let full = view.type == "all";
+				let categories = view.type == "compare" ? view.columns : topic.categoryOrder;
+				calculations = calculations.filter(function (calc) {  // (a category may have been renamed or deleted)
+					return topic.categoryOrder.includes(calc.a) && topic.categoryOrder.includes(calc.b);
+				});
+				let rows = rowsInView();
+				let row, item;
+				table.innerHTML = "";
+				if (full) {  // checkboxes for choosing categories
+					row = table.insertRow(-1);
+					item = cell("td", "clear", false);
+					item.textContent = "\u2193 Select";
+					row.appendChild(item);
+					categories.forEach(function (category, index) {
+						item = cell("td", "clear", false);
+						item.innerHTML = "<input type='checkbox' class='column-selector'> " + (index + 1);
+						row.appendChild(item);
+					});
+				}
+				row = table.insertRow(-1);  // what counts as "better" in each category (affects the color coding)
+				item = cell("td", "clear", false);
+				item.textContent = "Color";
+				row.appendChild(item);
+				categories.forEach(function (category) {
+					item = cell("td", "clear", false);
+					let select = document.createElement("select");
+					select.className = "direction";
+					select.dataset.category = category;
+					[["none", "Neutral"], ["higher", "Higher is better"], ["lower", "Lower is better"]].forEach(function (pair) {
+						select.appendChild(new Option(pair[1], pair[0]));
+					});
+					select.value = topic.direction[category] || "none";
+					item.appendChild(select);
+					row.appendChild(item);
+				});
+				calculations.forEach(function (calc, index) {
+					item = cell("td", "clear", false);
+					let select = document.createElement("select");
+					select.className = "calc-direction";
+					select.dataset.index = index;
+					[["none", "Neutral"], ["higher", "Higher is better"], ["lower", "Lower is better"]].forEach(function (pair) {
+						select.appendChild(new Option(pair[1], pair[0]));
+					});
+					select.value = calc.direction;
+					item.appendChild(select);
+					row.appendChild(item);
+				});
+				row = table.insertRow(-1);  // category names
+				item = cell("td", "clear", false);
+				item.textContent = "#";
+				row.appendChild(item);
+				categories.forEach(function (category) {
+					item = cell("th", "", full);
+					item.textContent = category;
+					row.appendChild(item);
+				});
+				calculations.forEach(function (calc) {
+					item = cell("th", "calculated", false);
+					item.textContent = calc.a + " " + calc.op + " " + calc.b;
+					row.appendChild(item);
+				});
+				rows.forEach(function (info) {  // the data
+					row = table.insertRow(-1);
+					row.className = "data-row";
+					item = cell("td", "clear", false);
+					item.textContent = info.number;
+					row.appendChild(item);
+					categories.forEach(function (category) {
+						item = cell("td", "data-cell", full);
+						item.textContent = info.entry[category] || "";
+						row.appendChild(item);
+					});
+					calculations.forEach(function (calc) {
+						item = cell("td", "calc-cell", false);
+						item.textContent = calculate(info.entry, calc);
+						row.appendChild(item);
+					});
+				});
+				if (!full && rows.length > 1) {  // color codes numbers relative to the others in the same category
+					let dataRows = Array.from(table.querySelectorAll("tr.data-row"));
+					categories.forEach(function (category, column) {
+						let cells = dataRows.map(function (dataRow) {
+							return dataRow.querySelectorAll("td.data-cell")[column];
+						});
+						colorCells(cells, topic.direction[category]);
+					});
+					calculations.forEach(function (calc, column) {
+						colorCells(dataRows.map(function (dataRow) {
+							return dataRow.querySelectorAll("td.calc-cell")[column];
+						}), calc.direction);
+					});
+				}
+				S.getId("viewStatus").textContent = view.type == "compare" ? "Comparing: " + view.columns.join(", ") :
+					view.type == "evaluate" ? 'Entries in "' + view.category + '" matching "' + view.term + '": ' + rows.length : "";
+				S.getId("showAll").style.display = full ? "none" : "inline-block";
+			}
+			function editTopic(change) {  // applies a structural change (new row, deleted column, ...) to the whole table
+				readTable();
+				view = {type: "all"};
+				change();
+				render();
+				autosave();
+			}
+
+			// ---------- navigation ----------
+			function showSection(selector) {
+				S.getId("subjectSelector").style.display = selector ? "block" : "none";
+				S.getId("subjectInformation").style.display = selector ? "none" : "block";
+				S.getClass("main-title")[0].textContent = selector ? "Comparisons" : (S.getId("subjectTitle").value || "Comparisons");
+			}
+			function fillSelector() {
+				let select = S.getId("subjectList");
+				select.innerHTML = "";
+				select.appendChild(new Option("Select a subject...", ""));
+				select.appendChild(new Option(SAMPLE_NAME, SAMPLE_NAME));
+				listTopics().forEach(function (name) {
+					select.appendChild(new Option(name, name));
+				});
+			}
 			function loadTable(name) {
 				if (name === "") {  // if an empty table should be created
-					S.getId("displayTable").innerHTML = "";
-					////
-					S.getId("showEditor").click();
-				} else {
-					//// load a certain subject
-                }
-            }
+					title = "";
+					topic = {lastUpdated: 0, categoryOrder: ["Category 1", "Category 2", "Category 3"], direction: {}, list: [{}, {}, {}]};
+					S.getId("subjectTitle").value = "";
+					if (!S.getId("showEditor").checked) {
+						S.getId("showEditor").click();
+					}
+				} else if (name == SAMPLE_NAME) {
+					title = "";  // saving it creates a new subject
+					topic = makeSample();
+					S.getId("subjectTitle").value = SAMPLE_NAME;
+				} else {  // load a certain subject
+					let info = M.local.recall(topicKey(name));
+					if (info instanceof Error) {
+						S.makeDialog("That subject couldn't be found.");
+						return;
+					}
+					title = name;
+					topic = info;
+					S.getId("subjectTitle").value = name;
+				}
+				view = {type: "all"};
+				calculations = [];
+				showSection(false);
+				render();
+			}
 
 			S.onLoad(function () {
-				if (M.local.recall("site settings") instanceof Error || M.local.recall("site settings/home page") instanceof Error || M.local.recall("site settings/home page") == "subject selector") {
-					//// open on the subject selector
+				fillSelector();
+				let home = M.local.recall("site settings/home page");  // "subject selector" or the title of a subject
+				if (home instanceof Error || home == "subject selector" || !listTopics().includes(home)) {
+					showSection(true);  // open on the subject selector
 				} else {  // if opening to a specific subject
+					loadTable(home);
+				}
+			});
 
-                }
+			S.listen("subjectList", "change", function () {
+				if (S.getId("subjectList").value != "") {
+					loadTable(S.getId("subjectList").value);
+				}
+			});
+			S.listen("syncData", "click", syncWithAccount);
+			S.listen("showEditor", "change", function () {
+				S.getId("editingSection").style.display = S.getId("showEditor").checked ? "block" : "none";
+			});
+			S.listen("toSelector", "click", function () {
+				readTable();
+				autosave();
+				fillSelector();
+				showSection(true);
+			});
+			S.listen("save", "click", saveTopic);
+			S.listen("displayTable", "focusout", function () {  // saves edits as the user goes
+				readTable();
+				autosave();
+			});
+			S.listen("displayTable", "change", function (event) {  // when a "Color" setting changes
+				if (event.target.classList.contains("calc-direction")) {
+					calculations[event.target.dataset.index].direction = event.target.value;
+					readTable();
+					render();
+				} else if (event.target.classList.contains("direction")) {
+					if (view.type == "all") {
+						readTable();
+					} else {
+						topic.direction[event.target.dataset.category] = event.target.value;
+						render();
+					}
+					autosave();
+				}
+			});
+			S.listen("showAll", "click", function () {
+				view = {type: "all"};
+				render();
+			});
+
+			// ---------- comparing and evaluating ----------
+			function selectedColumns() {  // the positions of the checked category boxes
+				return Array.from(document.querySelectorAll("#displayTable input.column-selector")).map(function (box, index) {
+					return box.checked ? index : -1;
+				}).filter(function (index) {
+					return index > -1;
+				});
+			}
+			S.listen("compare", "click", function () {
+				if (view.type != "all") {
+					S.makeDialog('Press "Show all" to return to the full table first.');
+					return;
+				}
+				let picked = selectedColumns();
+				if (picked.length < 2) {
+					S.makeDialog("Use the checkboxes above the table to select at least two categories.");
+					return;
+				}
+				readTable();
+				view = {type: "compare", columns: picked.map(function (index) {
+					return topic.categoryOrder[index];
+				})};
+				render();
+			});
+			S.listen("evaluate", "click", function () {
+				if (view.type != "all") {
+					S.makeDialog('Press "Show all" to return to the full table first.');
+					return;
+				}
+				let picked = selectedColumns();
+				if (picked.length != 1) {
+					S.makeDialog("Use the checkboxes above the table to select exactly one category.");
+					return;
+				}
+				readTable();
+				let category = topic.categoryOrder[picked[0]];
+				let seen = {};
+				let unique = [];
+				topic.list.forEach(function (entry) {  // finds each unique item (ignoring repeats and capitalization)
+					let value = String(entry[category] || "").trim();
+					if (value != "" && !seen[value.toLowerCase()]) {
+						seen[value.toLowerCase()] = true;
+						unique.push(value);
+					}
+				});
+				unique.sort(function (a, b) {
+					return a.toLowerCase() < b.toLowerCase() ? -1 : 1;
+				});
+				let box = document.createElement("div");
+				let prompt = document.createElement("p");
+				prompt.textContent = 'Choose an item in "' + category + '" to evaluate.';
+				let list = document.createElement("select");
+				list.size = Math.min(Math.max(unique.length, 2), 10);
+				let search = document.createElement("input");
+				search.type = "text";
+				search.placeholder = "Search this category instead";
+				function fillList() {  // typing in the search box narrows the list
+					list.innerHTML = "";
+					unique.filter(function (item) {
+						return item.toLowerCase().includes(search.value.trim().toLowerCase());
+					}).forEach(function (item) {
+						list.appendChild(new Option(item, item));
+					});
+					list.selectedIndex = 0;
+				}
+				search.addEventListener("input", fillList);
+				fillList();
+				[prompt, list, document.createElement("br"), search].forEach(function (part) {
+					box.appendChild(part);
+				});
+				S.makeDialog(box, ["Evaluate", function () {
+					let typed = search.value.trim();
+					if (typed != "") {  // a typed search matches anywhere in the text
+						view = {type: "evaluate", category: category, term: typed, wholeWord: false};
+					} else if (list.value != "") {  // a chosen item matches as a whole word
+						view = {type: "evaluate", category: category, term: list.value, wholeWord: true};
+					} else {
+						return;
+					}
+					render();
+				}], "Cancel");
+			});
+
+			S.listen("calculate", "click", function () {
+				readTable();
+				let numeric = topic.categoryOrder.filter(function (category) {  // categories with at least one number
+					return topic.list.some(function (entry) {
+						return !isNaN(toNumber(entry[category] || ""));
+					});
+				});
+				if (numeric.length < 2) {
+					S.makeDialog("At least two categories need numerical data before a calculation can be made.");
+					return;
+				}
+				let box = document.createElement("div");
+				let prompt = document.createElement("p");
+				prompt.textContent = "Choose the calculations to display. They're only shown, not saved with the subject.";
+				let lines = document.createElement("div");
+				function addLine(calc) {
+					let line = document.createElement("div");
+					let first = document.createElement("select");
+					let operation = document.createElement("select");
+					let second = document.createElement("select");
+					numeric.forEach(function (category) {
+						first.appendChild(new Option(category, category));
+						second.appendChild(new Option(category, category));
+					});
+					Object.keys(OPERATIONS).forEach(function (symbol) {
+						operation.appendChild(new Option(symbol, symbol));
+					});
+					first.value = calc.a;
+					operation.value = calc.op;
+					second.value = calc.b;
+					[first, operation, second].forEach(function (part) {
+						line.appendChild(part);
+					});
+					lines.appendChild(line);
+				}
+				if (calculations.length > 0) {
+					calculations.forEach(addLine);
+				} else {
+					addLine({a: numeric[0], op: "\u00f7", b: numeric[1]});
+				}
+				let more = document.createElement("button");
+				more.textContent = "Add another";
+				more.addEventListener("click", function () {
+					addLine({a: numeric[0], op: "\u00f7", b: numeric[1]});
+				});
+				[prompt, lines, more].forEach(function (part) {
+					box.appendChild(part);
+				});
+				S.makeDialog(box, ["Show", function () {
+					let old = calculations;
+					calculations = Array.from(lines.children).map(function (line) {
+						let parts = line.querySelectorAll("select");
+						let previous = old.find(function (calc) {  // keeps an existing color setting
+							return calc.a == parts[0].value && calc.op == parts[1].value && calc.b == parts[2].value;
+						});
+						return {a: parts[0].value, op: parts[1].value, b: parts[2].value, direction: previous ? previous.direction : "none"};
+					});
+					render();
+				}], ["Clear", function () {
+					calculations = [];
+					render();
+				}], "Cancel");
+			});
+
+			// ---------- editing ----------
+			S.listen("newRow", "click", function () {
+				editTopic(function () {
+					topic.list.push({});
+				});
+			});
+			S.listen("newColumn", "click", function () {
+				editTopic(function () {
+					let number = topic.categoryOrder.length + 1;
+					while (topic.categoryOrder.includes("Category " + number)) {
+						number++;
+					}
+					topic.categoryOrder.push("Category " + number);
+				});
+			});
+			S.listen("deleteRow", "click", function () {
+				readTable();
+				let number = Number(S.getId("rowNumber").value);
+				if (Number.isInteger(number) && number >= 1 && number <= topic.list.length) {
+					editTopic(function () {
+						topic.list.splice(number - 1, 1);
+					});
+				} else {
+					S.makeDialog("Enter the number of an existing row.");
+				}
+			});
+			S.listen("deleteColumn", "click", function () {
+				readTable();
+				let number = Number(S.getId("columnNumber").value);
+				if (Number.isInteger(number) && number >= 1 && number <= topic.categoryOrder.length && topic.categoryOrder.length > 1) {
+					editTopic(function () {
+						let removed = topic.categoryOrder.splice(number - 1, 1)[0];
+						delete topic.direction[removed];
+						topic.list.forEach(function (entry) {
+							delete entry[removed];
+						});
+					});
+				} else {
+					S.makeDialog("Enter the number of an existing column (at least one must remain).");
+				}
+			});
+			S.listen("deleteSubject", "click", function () {
+				S.makeDialog('Delete "' + (title || "this subject") + '"? This can\'t be undone.', ["Delete", function () {
+					if (title) {
+						M.local.forget(topicKey(title));
+						markDeleted(title);
+					}
+					title = "";
+					fillSelector();
+					showSection(true);
+				}], "Cancel");
 			});
 		</script>
 		<link rel="stylesheet" href="https://epicenterprograms.github.io/standards/formatting/foundation.css">
@@ -41,13 +611,13 @@
 			#subjectInformation {
 				display: none;
 			}
-            #displayTable {
-                display: inline-block;
-                padding: .1em;  /* prevents unnecessary scroll bar */
-                max-width: 100%;
-                max-height: 40em;
-                overflow: auto;
-            }
+			#displayTable {
+				display: inline-block;
+				padding: .1em;  /* prevents unnecessary scroll bar */
+				max-width: 100%;
+				max-height: 40em;
+				overflow: auto;
+			}
 			#editingSection {
 				display: none;
 			}
@@ -105,8 +675,16 @@
 				<button id="evaluate">
 					Evaluate options
 				</button>
+				<button id="calculate">
+					Calculate...
+				</button>
+				<button id="showAll">
+					Show all
+				</button>
 				<br>
-				<table id="displayTable" contenteditable="true"></table>
+				<div id="viewStatus"></div>
+				<br>
+				<table id="displayTable"></table>
 				<br>
 				<br>
 				<input type="checkbox" id="showEditor">
@@ -123,20 +701,17 @@
 					<button id="deleteRow">
 						Delete row...
 					</button>
-					<input type="number" id="rowNumber" placeholder="#">
+					<input type="number" id="rowNumber" placeholder="#" style="width:3em">
 					<button id="deleteColumn">
 						Delete column...
 					</button>
-					<input type="number" id="columnNumber" placeholder="#">
-					<br>
-					<button id="resetFamiliarity">
-						Reset
-					</button>
-					familiarity of column number
-					<input type="number" id="familiarityColumn" placeholder="#">
+					<input type="number" id="columnNumber" placeholder="#" style="width:3em">
 					<br>
 					<button id="save">
 						Save
+					</button>
+					<button id="deleteSubject">
+						Delete subject
 					</button>
 				</div>
 				<br>
