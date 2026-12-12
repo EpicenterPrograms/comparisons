@@ -132,7 +132,10 @@
 			};
 			function calculate(entry, calc) {  // the displayed result for one row ("" if it can't be calculated)
 				let result = OPERATIONS[calc.op](toNumber(entry[calc.a] || ""), toNumber(entry[calc.b] || ""));
-				return isFinite(result) ? String(Number(result.toPrecision(3))) : "";
+				if (calc.op2) {  // optional extra step; order of operations is simply left to right
+					result = OPERATIONS[calc.op2](result, toNumber(entry[calc.c] || ""));
+				}
+				return isFinite(result) ? String(Number(result.toPrecision(4))) : "";
 			}
 			function colorCells(cells, direction) {  // color codes the numbers in a list of cells relative to each other
 				let values = cells.map(function (item) {
@@ -212,7 +215,7 @@
 				let full = view.type == "all";
 				let categories = view.type == "compare" ? view.columns : topic.categoryOrder;
 				calculations = calculations.filter(function (calc) {  // (a category may have been renamed or deleted)
-					return topic.categoryOrder.includes(calc.a) && topic.categoryOrder.includes(calc.b);
+					return topic.categoryOrder.includes(calc.a) && topic.categoryOrder.includes(calc.b) && (!calc.op2 || topic.categoryOrder.includes(calc.c));
 				});
 				let rows = rowsInView();
 				let row, item;
@@ -267,7 +270,7 @@
 				});
 				calculations.forEach(function (calc) {
 					item = cell("th", "calculated", false);
-					item.textContent = calc.a + " " + calc.op + " " + calc.b;
+					item.textContent = calc.a + " " + calc.op + " " + calc.b + (calc.op2 ? " " + calc.op2 + " " + calc.c : "");
 					row.appendChild(item);
 				});
 				rows.forEach(function (info) {  // the data
@@ -516,10 +519,25 @@
 					Object.keys(OPERATIONS).forEach(function (symbol) {
 						operation.appendChild(new Option(symbol, symbol));
 					});
+					let operation2 = document.createElement("select");  // optional extra step
+					let third = document.createElement("select");
+					operation2.appendChild(new Option("(none)", ""));
+					Object.keys(OPERATIONS).forEach(function (symbol) {
+						operation2.appendChild(new Option(symbol, symbol));
+					});
+					numeric.forEach(function (category) {
+						third.appendChild(new Option(category, category));
+					});
 					first.value = calc.a;
 					operation.value = calc.op;
 					second.value = calc.b;
-					[first, operation, second].forEach(function (part) {
+					operation2.value = calc.op2 || "";
+					third.value = calc.c || numeric[0];
+					third.style.display = operation2.value ? "" : "none";
+					operation2.addEventListener("change", function () {
+						third.style.display = operation2.value ? "" : "none";
+					});
+					[first, operation, second, operation2, third].forEach(function (part) {
 						line.appendChild(part);
 					});
 					lines.appendChild(line);
@@ -541,10 +559,12 @@
 					let old = calculations;
 					calculations = Array.from(lines.children).map(function (line) {
 						let parts = line.querySelectorAll("select");
+						let op2 = parts[3].value;
+						let c = op2 ? parts[4].value : "";
 						let previous = old.find(function (calc) {  // keeps an existing color setting
-							return calc.a == parts[0].value && calc.op == parts[1].value && calc.b == parts[2].value;
+							return calc.a == parts[0].value && calc.op == parts[1].value && calc.b == parts[2].value && (calc.op2 || "") == op2 && (calc.c || "") == c;
 						});
-						return {a: parts[0].value, op: parts[1].value, b: parts[2].value, direction: previous ? previous.direction : "none"};
+						return {a: parts[0].value, op: parts[1].value, b: parts[2].value, op2: op2, c: c, direction: previous ? previous.direction : "none"};
 					});
 					render();
 				}], ["Clear", function () {
